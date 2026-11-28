@@ -8,22 +8,7 @@ TOKEN = os.environ.get("TOKEN")
 VT_KEY = os.environ.get("VT_KEY")
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("👋 Привет! Отправь файл до 20 МБ или ссылку на него.")
-
-async def wait_for_report(analysis_id):
-    for _ in range(15): # Ждем до 75 секунд
-        await asyncio.sleep(5)
-        try:
-            report = requests.get(
-                f"https://www.virustotal.com/api/v3/analyses/{analysis_id}",
-                headers={"x-apikey": VT_KEY},
-                timeout=30,
-            ).json()
-            if report["data"]["attributes"].get("status") == "completed":
-                return report["data"]["attributes"].get("stats")
-        except Exception:
-            pass
-    return None
+    await update.message.reply_text("👋 Привет! Отправь файл до 20 МБ.")
 
 async def check_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
@@ -33,7 +18,7 @@ async def check_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Файл больше 20 МБ.")
         return
 
-    await update.message.reply_text("⏳ Анализирую файл...")
+    await update.message.reply_text("⏳ Скачиваю и проверяю через VirusTotal...")
     tg_file = await doc.get_file()
     path = f"tmp_{doc.file_id}"
     await tg_file.download_to_drive(path)
@@ -43,36 +28,55 @@ async def check_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             r = requests.post("https://www.virustotal.com/api/v3/files", headers={"x-apikey": VT_KEY}, files={"file": fp}, timeout=120)
         os.remove(path)
 
-        # Если файл уже есть (ошибка 409), берем его ID из ответа
-        if r.status_code == 409:
-            file_id = r.json()["data"]["id"]
-            # Запрашиваем готовый отчет по ID файла
-            report = requests.get(f"https://www.virustotal.com/api/v3/files/{file_id}", headers={"x-apikey": VT_KEY}).json()
-            stats = report["data"]["attributes"]["last_analysis_stats"]
-        elif r.status_code == 200:
-            # Если файл новый, ждем проверку
-            analysis_id = r.json()["data"]["id"]
-            stats = await wait_for_report(analysis_id)
-            if not stats:
-                await update.message.reply_text("⚠️ VirusTotal долго проверяет. Попробуй позже.")
+        # Если лимит превышен (429) или ошибка авторизации (401)
+        if r.status_code in [401, 429, 409]:
+            if r.status_code == 409:
+                file_id = r.json()["data"]["id"]
+            elif r.status_code == 429:
+                await update.message.reply_text("⚠️ Лимит запросов VirusTotal исчерпан (макс 4 файла в минуту). Подожди минутку и попробуй снова.")
                 return
+            else:
+                await update.message.reply_text("⚠️ Ошибка ключа VirusTotal. Проверь VT_KEY на Render.")
+                return
+        elif r.status_code == 200:
+            file_id = r.json()["data"]["id"]
         else:
-            await update.message.reply_text(f"⚠️ Ошибка VirusTotal: {r.status_code}")
+            await update.message.reply_text(f"⚠️ Неизвестная ошибка VirusTotal: {r.status_code}")
+            return
+
+        # Ждем результат
+        stats = None
+        for _ in range(15):
+            await asyncio.sleep(5)
+            report = requests.get(f"https://www.virustotal.com/api/v3/analyses/{file_id}", headers={"x-apikey": VT_KEY})
+            
+            if report.status_code == 200:
+                json_data = report.json()
+                status = json_data.get("data", {}).get("attributes", {}).get("status")
+                if status == "completed":
+                    stats = json_data["data"]["attributes"]["stats"]
+                    break
+            elif report.status_code == 404:
+                # Если это был старый файл из 409 ошибки, запрашиваем напрямую
+                report2 = requests.get(f"https://www.virustotal.com/api/v3/files/{file_id}", headers={"x-apikey": VT_KEY})
+                if report2.status_code == 200:
+                    stats = report2.json()["data"]["attributes"]["last_analysis_stats"]
+                    break
+
+        if not stats:
+            await update.message.reply_text("⚠️ VirusTotal проверяет файл слишком долго. Попробуй позже.")
             return
 
         malicious = stats.get("malicious", 0)
         suspicious = stats.get("suspicious", 0)
         undetected = stats.get("undetected", 0)
-        
-        # ВАЖНО: считаем общее количество только если оно не пустое
         total_scans = malicious + suspicious + undetected
 
         if malicious == 0 and suspicious == 0:
             await update.message.reply_text(
-                f"✅ *Файл безопасен, готов к установке!*\n\n"
-                f"📄 Имя: `{doc.file_name}`\n"
-                f"⚖️ Размер: {round((doc.file_size or 0) / (1024 * 1024), 2)} МБ\n\n"
-                f"🛡 *Результат проверки:*\n"
+                f"✅ *Файл безопасен!*\n\n"
+                f"📄 Имя: `{doc.file_name}`\n\n"
+                f"🛡 *Результат:*\n"
                 f"Проверено антивирусов: {total_scans}\n"
                 f"Вирусов: 0\n"
                 f"Подозрений: 0",
@@ -81,18 +85,16 @@ async def check_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             await update.message.reply_text(
                 f"🚨 *ВНИМАНИЕ! УГРОЗА!*\n\n"
-                f"📄 Имя: `{doc.file_name}`\n"
-                f"⚖️ Размер: {round((doc.file_size or 0) / (1024 * 1024), 2)} МБ\n\n"
-                f"☣️ *Результат проверки:*\n"
+                f"📄 Имя: `{doc.file_name}`\n\n"
+                f"☣️ *Результат:*\n"
                 f"❗️ Нашли вирусы: {malicious}\n"
-                f"⚠️ Подозрений: {suspicious}\n\n"
-                f"*НЕ УСТАНАВЛИВАЙТЕ ЭТОТ ФАЙЛ!*",
+                f"⚠️ Подозрений: {suspicious}",
                 parse_mode="Markdown"
             )
 
     except Exception as e:
         if os.path.exists(path): os.remove(path)
-        await update.message.reply_text(f"⚠️ Ошибка: {e}")
+        await update.message.reply_text(f"⚠️ Ошибка кода: {e}")
 
 # Фейковый сервер для Render
 import threading
